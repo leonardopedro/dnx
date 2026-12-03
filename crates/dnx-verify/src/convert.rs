@@ -148,10 +148,32 @@ impl Builder<'_> {
             if raw == 0 {
                 continue;
             }
-            let peer = self.emit_port(PortId::from_raw(raw))?;
+            let peer = PortId::from_raw(raw);
+            // The wire from a value to the root is `Net::root`, not a port.
+            // `emit_port` elides the root's free slot and forwards to the
+            // value, so emitting this one would walk back into `node` and
+            // wire its principal to itself — an `EXPLICIT_PRINCIPAL` edge in
+            // the kernel serializer that the same term compiled by Austral
+            // does not have.
+            if pk == PortKind::Principal && self.is_root_free_slot(peer) {
+                continue;
+            }
+            let peer = self.emit_port(peer)?;
             self.out.wire(KernelPort::new(node, slot), peer);
         }
         Ok(node)
+    }
+
+    /// Whether `p` is the free slot the kernel root is taken from.
+    fn is_root_free_slot(&self, p: PortId) -> bool {
+        !p.is_null()
+            && !p.is_eraser()
+            && self.root_is_free
+            && p.slot_idx() == self.root_idx
+            && self
+                .src
+                .slot_view_at(p.slot_idx())
+                .is_some_and(SlotView::is_free)
     }
 
     fn kind_of(&self, view: SlotView) -> Result<AgentKind, ConvertError> {

@@ -95,6 +95,19 @@ fn equivalent(nix: &str, austral: &str) -> (String, usize) {
 }
 
 #[test]
+fn scalar_principal_is_the_root_not_a_self_loop() {
+    // A reduced scalar's dnx principal is the root wire. Emitting it as a
+    // port walks through the root's free slot back to the value and wires the
+    // `Lit` to itself, which the kernel serializer records as an explicit
+    // principal edge the Austral side does not have.
+    let expected = kernel_hash(|net| {
+        net.alloc_node(AgentKind::Lit(logos::core_ir::Literal::Int64(20)));
+        net.root = Port::new(0, 0);
+    });
+    assert_eq!(nix_side("2 + 3 * 6").unwrap().hash, expected);
+}
+
+#[test]
 fn closed_arithmetic_is_equivalent() {
     let (_, pairs) = equivalent("2 + 3", "(2 + 3)");
     assert_eq!(pairs, 1, "a literal normal form is one canonical node");

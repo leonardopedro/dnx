@@ -86,6 +86,43 @@ pair is checked. The committed example manifest is
 `just verify-examples path/to/pairs.json` checks another manifest (the path is
 positional; `MANIFEST=…` would be read by `just` as a variable override).
 
+## Per-pair digest table
+
+A verdict says *whether* the two sides match; the table says *what each side
+hashed to*. That matters when the kernel's serializer changes under a pinned
+translator: every pair then reads `different` at once, and the digests name the
+pair and side that moved. Both hashes come from separate commands, so a table
+is a small loop over the manifest's pairs:
+
+```bash
+digest() { # file, side
+  case $2 in
+    nix) dnx-verify nix-hash --file "$1" --json ;;
+    austral) dnx-verify austral-hash --file "$1" --json ;;
+  esac | sed -n 's/.*"unf_hash":"\([0-9a-f]\{64\}\)".*/\1/p'
+}
+for name in arith apply bool float precedence; do
+  printf '  %-10s nix=%s austral=%s\n' "$name" \
+    "$(digest crates/dnx-verify/examples/$name.nix nix)" "$(digest crates/dnx-verify/examples/$name.aum austral)"
+done
+```
+
+Over the committed examples that prints the digests the batch above compares
+(captured 2026-12-03, kernel `unf_hash`):
+
+```
+  arith      nix=4214d7f6334e3fca1292e9b3be204ec930a0bdf3e972319cc52a7768b4c2fdd8 austral=4214d7f6334e3fca1292e9b3be204ec930a0bdf3e972319cc52a7768b4c2fdd8
+  apply      nix=2eb771db5a5d2bfc8539b068d8dbcebaa0b1028fc9369e12c50f00462437d0b4 austral=2eb771db5a5d2bfc8539b068d8dbcebaa0b1028fc9369e12c50f00462437d0b4
+  bool       nix=25dfd29c09617dcc9852281c030e5b3037a338a4712a42a21c907f259c6412a0 austral=25dfd29c09617dcc9852281c030e5b3037a338a4712a42a21c907f259c6412a0
+  float      nix=c874bca8c75b1e3e5a15d75ee5ce5c595f97377165614642e5da1af312c66b56 austral=c874bca8c75b1e3e5a15d75ee5ce5c595f97377165614642e5da1af312c66b56
+  precedence nix=bf20e9c9b8addef74f91d399e9ebb5bc7778de38c127e968d34d1ba3dea17cb2 austral=7fbc953483a288d4196b4da567b24db1a91f84a8d0ed6453d2e7898929af67cc
+```
+
+Equal digests are the equivalent pairs; `precedence` is the declared mismatch
+(7 versus 9), so its two sides are the only row that differs. Rows that share a
+digest (`apply` and `let`/`mul` elsewhere) reduce to the same canonical net, not
+the same source text.
+
 ## Generating a starter manifest
 
 `scan` turns a folder of translation outputs into a manifest: it walks `DIR`
