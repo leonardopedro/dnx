@@ -1,0 +1,21 @@
+[package]
+name = "dnx-js"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+dnx-ast = { path = "../dnx-ast" }
+dnx-core = { path = "../dnx-core" }
+dnx-elab = { path = "../dnx-elab" }
+dnx-lang = { path = "../dnx-lang" }
+dnx-prim = { path = "../dnx-prim" }
+dnx-read = { path = "../dnx-read" }
+oxc_allocator = "0.56"
+oxc_ast = "0.56"
+oxc_diagnostics = "0.56"
+oxc_parser = "0.56"
+oxc_semantic = "0.56"
+oxc_span = "0.56"
+oxc_syntax = "0.56"
+oxc_transformer = "0.56"
+thiserror = "2.0"
