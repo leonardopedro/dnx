@@ -36,7 +36,7 @@ use convert::ConvertError;
 use dnx_core::prim::{PrimState, PrimValue};
 use dnx_core::{Canonical, Net, PortId, ΔK};
 use dnx_lang::runtime::NixRuntime;
-use logos::deltanet::{unf_hash_string, Net as KernelNet};
+use logos::deltanet::{canonical_serialize, unf_hash_string, Net as KernelNet, Port};
 
 #[derive(Debug)]
 pub enum VerifyError {
@@ -218,6 +218,167 @@ fn compare(left: Side, right: Side) -> Result<Verdict, VerifyError> {
         right,
         witness_pairs,
     })
+}
+
+/// One differing node position of a [`Counterexample`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeDiff {
+    /// Index in the canonical root-directed DFS walk (0 is the root).
+    pub position: usize,
+    /// Slot path from the root, e.g. `root.1.2`.
+    pub path: String,
+    /// Left-side agent label, or `<absent>` when that side ended.
+    pub left: String,
+    /// Right-side agent label, or `<absent>` when that side ended.
+    pub right: String,
+}
+
+/// A node-level counterexample for a [`Verdict::Different`] pair.
+///
+/// The two nets are walked in the kernel's canonical first-visit order (the
+/// same traversal the UNF serializer and isomorphism witness use), so position
+/// `i` pairs node `i` of the left net with node `i` of the right net without
+/// depending on allocation order. `diffs` lists the first differing positions
+/// (up to eight). When every position carries the same label and the digests
+/// still differ, the difference is in wiring or back-references and `detail`
+/// names the first differing canonical byte.
+#[derive(Debug, Clone)]
+pub struct Counterexample {
+    pub left_nodes: usize,
+    pub right_nodes: usize,
+    pub diffs: Vec<NodeDiff>,
+    pub detail: String,
+}
+
+impl Counterexample {
+    pub fn is_empty(&self) -> bool {
+        self.diffs.is_empty() && self.detail.is_empty()
+    }
+}
+
+/// Resolve a port through freed nodes the way the canonical serializer does.
+fn live_port(net: &KernelNet, port: Option<&Port>) -> Option<Port> {
+    let mut current = port?.clone();
+    for _ in 0..=4096 {
+        current = net.resolve_port(&current);
+        let node = net
+            .nodes
+            .get(current.node as usize)
+            .and_then(Option::as_ref)?;
+        if !node.freed {
+            if usize::from(current.slot) >= node.ports.len() {
+                return None;
+            }
+            return Some(current);
+        }
+        let next = node.ports.get(current.slot as usize)?.as_ref()?;
+        current = next.clone();
+    }
+    None
+}
+
+/// Canonical first-visit walk: `(path, agent label)` per reachable live node.
+fn canonical_walk(net: &KernelNet) -> Vec<(String, String)> {
+    use std::collections::HashSet;
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut out = Vec::new();
+    let mut pending: Vec<(Option<Port>, String, Option<Port>)> =
+        vec![(Some(net.root.clone()), "root".to_string(), None)];
+    let mut visited = 0usize;
+    while let Some((target, path, parent)) = pending.pop() {
+        visited += 1;
+        if visited > 8_000_000 {
+            break;
+        }
+        let Some(port) = live_port(net, target.as_ref()) else {
+            continue;
+        };
+        let Some(node) = net.nodes.get(port.node as usize).and_then(Option::as_ref) else {
+            continue;
+        };
+        if !seen.insert(port.node) {
+            continue;
+        }
+        out.push((path.clone(), format!("{}", node.kind)));
+        let principal = live_port(net, node.ports.first().and_then(|p| p.as_ref()));
+        let implicit = port.slot == 0 && principal == parent;
+        let first = if implicit { 1 } else { 0 };
+        for slot in (first..=node.kind.aux_count()).rev() {
+            let child = node.ports.get(slot as usize).and_then(|p| p.as_ref());
+            let child_path = format!("{path}.{slot}");
+            pending.push((
+                child.cloned(),
+                child_path,
+                Some(Port::new(port.node, slot)),
+            ));
+        }
+    }
+    out
+}
+
+/// Node-level counterexample between two sides of a differing comparison.
+///
+/// This is a diagnosis of `Verdict::Different`: it does not change the
+/// verdict or the exit status. Calling it on two sides with equal canonical
+/// nets gives an empty counterexample.
+pub fn counterexample(left: &Side, right: &Side) -> Counterexample {
+    let lw = canonical_walk(&left.net);
+    let rw = canonical_walk(&right.net);
+    let mut diffs = Vec::new();
+    let max = lw.len().max(rw.len());
+    for i in 0..max {
+        let l = lw.get(i);
+        let r = rw.get(i);
+        if l.map(|(_, kind)| kind) == r.map(|(_, kind)| kind) {
+            continue;
+        }
+        let (path, left_label, right_label) = match (l, r) {
+            (Some((path, left)), Some((_, right_label))) => {
+                (path.clone(), left.clone(), right_label.clone())
+            }
+            (Some((path, left)), None) => (path.clone(), left.clone(), "<absent>".into()),
+            (None, Some((path, right_label))) => {
+                (path.clone(), "<absent>".into(), right_label.clone())
+            }
+            (None, None) => continue,
+        };
+        diffs.push(NodeDiff {
+            position: i,
+            path,
+            left: left_label,
+            right: right_label,
+        });
+        if diffs.len() >= 8 {
+            break;
+        }
+    }
+    let mut detail = String::new();
+    if diffs.is_empty() && left.hash != right.hash {
+        let lb = canonical_serialize(&left.net).unwrap_or_default();
+        let rb = canonical_serialize(&right.net).unwrap_or_default();
+        let off = lb
+            .iter()
+            .zip(&rb)
+            .position(|(a, b)| a != b)
+            .unwrap_or(lb.len().min(rb.len()));
+        let lval = lb
+            .get(off)
+            .map(|b| format!("0x{b:02x}"))
+            .unwrap_or_else(|| "end".into());
+        let rval = rb
+            .get(off)
+            .map(|b| format!("0x{b:02x}"))
+            .unwrap_or_else(|| "end".into());
+        detail = format!(
+            "wiring/back-reference differs at canonical byte {off} (left={lval} right={rval})"
+        );
+    }
+    Counterexample {
+        left_nodes: lw.len(),
+        right_nodes: rw.len(),
+        diffs,
+        detail,
+    }
 }
 
 /// Human-readable detail for a primitive value, used by the CLI.

@@ -141,6 +141,100 @@ fn float_literals_compare_by_bits() {
     equivalent("3.5", "3.5");
 }
 
+#[test]
+fn counterexample_names_the_differing_value_nodes() {
+    use dnx_verify::counterexample;
+    match check("2 + 3", "(2 + 4)") {
+        Ok(Verdict::Different { left, right }) => {
+            let diff = counterexample(&left, &right);
+            assert_eq!(diff.left_nodes, 1);
+            assert_eq!(diff.right_nodes, 1);
+            assert_eq!(
+                diff.diffs,
+                vec![dnx_verify::NodeDiff {
+                    position: 0,
+                    path: "root".into(),
+                    left: "5".into(),
+                    right: "6".into(),
+                }]
+            );
+            assert!(diff.detail.is_empty());
+        }
+        other => panic!("expected a mismatch, got {other:?}"),
+    }
+}
+
+#[test]
+fn counterexample_is_empty_for_equal_nets() {
+    use dnx_verify::counterexample;
+    let side = austral_side(ENTITY_MODULE).unwrap();
+    let diff = counterexample(&side, &side);
+    assert!(diff.is_empty(), "{diff:?}");
+    assert_eq!(diff.left_nodes, 1);
+}
+
+#[test]
+fn counterexample_names_a_changed_entity_label() {
+    use dnx_verify::counterexample;
+    let other = ENTITY_MODULE.replace("ExitSuccess", "ExitFailure");
+    match austral_check(ENTITY_MODULE, &other) {
+        Ok(Verdict::Different { left, right }) => {
+            let diff = counterexample(&left, &right);
+            assert_eq!(diff.diffs.len(), 1, "{diff:?}");
+            assert_eq!(diff.diffs[0].position, 0);
+            assert_eq!(diff.diffs[0].path, "root");
+            assert!(diff.diffs[0].left.contains("ExitSuccess"), "{diff:?}");
+            assert!(diff.diffs[0].right.contains("ExitFailure"), "{diff:?}");
+        }
+        other => panic!("expected a mismatch, got {other:?}"),
+    }
+}
+
+#[test]
+fn cli_austral_check_prints_the_node_counterexample() {
+    let bin = env!("CARGO_BIN_EXE_dnx-verify");
+    let output = std::process::Command::new(bin)
+        .args([
+            "austral-check",
+            "--reference-expr",
+            "let s: Int64 = x + y; return s;",
+            "--austral-expr",
+            "let s: Int64 = x - y; return s;",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("NOT equivalent"), "{stdout}");
+    assert!(stdout.contains("diff      node "), "{stdout}");
+    assert!(stdout.contains("left=Add64"), "{stdout}");
+    assert!(stdout.contains("right=Sub64"), "{stdout}");
+}
+
+#[test]
+fn cli_json_carries_the_node_counterexample() {
+    let bin = env!("CARGO_BIN_EXE_dnx-verify");
+    let output = std::process::Command::new(bin)
+        .args([
+            "austral-check",
+            "--reference-expr",
+            "let s: Int64 = x + y; return s;",
+            "--austral-expr",
+            "let s: Int64 = x - y; return s;",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(value["verdict"], "different");
+    let diffs = value["counterexample"]["diffs"].as_array().unwrap();
+    assert!(!diffs.is_empty());
+    assert_eq!(diffs[0]["left"], "Add64");
+    assert_eq!(diffs[0]["right"], "Sub64");
+}
+
 /// The smallest module that reduces to an `Entity` rather than a value.
 const ENTITY_MODULE: &str = "module body Probe is\n\
        function main(): ExitCode is\n\

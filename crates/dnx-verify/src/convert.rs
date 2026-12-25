@@ -272,6 +272,8 @@ fn kind_name(kind: &AgentKind) -> &'static str {
         AgentKind::Lit(_) => "Lit",
         AgentKind::Con(..) => "Con",
         AgentKind::Fold => "Fold",
+        AgentKind::Ite => "Ite",
+        AgentKind::Match(_) => "Match",
         AgentKind::Entity(_) => "Entity",
     }
 }

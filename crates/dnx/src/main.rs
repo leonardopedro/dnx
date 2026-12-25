@@ -4,6 +4,7 @@
 
 use dnx_drv::{from_attrs, Derivation};
 use dnx_flake::{Flake, LockStatus, OutputKind};
+use dnx_js::runtime::JsRuntime;
 use dnx_lang::is_literal_attrset;
 use dnx_lang::runtime::{NixEvalResult, NixRuntime};
 use dnx_pyparse::PyRuntime;
@@ -22,6 +23,8 @@ commands:
   py eval EXPR                evaluate a Python-subset expression
   py FILE.py                  evaluate a Python-subset file
                               (same δ-net engine as Nix — one substrate)
+  js eval EXPR                evaluate a JavaScript/TypeScript expression
+  js FILE.js|.ts              evaluate a JS/TS file on the same δ-net engine
   test FILE [--jobs N]        run a nix-unit-style test suite in parallel
        [--no-cache]           (re-runs hit a content cache; --no-cache to bypass)
   build [-f PATH|.#ATTR|EXPR] build a derivation → store path
@@ -42,6 +45,7 @@ fn main() {
     match args.get(1).map(String::as_str) {
         Some("eval") => cmd_eval(&args[2..]),
         Some("py") => cmd_py(&args[2..]),
+        Some("js") => cmd_js(&args[2..]),
         Some("test") => cmd_test(&args[2..]),
         Some("build") => cmd_build(&args[2..]),
         Some("flake") => cmd_flake(&args[2..]),
@@ -211,6 +215,19 @@ fn print_eval(result: &NixEvalResult) {
     }
 }
 
+/// Like `print_eval`, but floats use JavaScript `Number::toString` style:
+/// shortest round-trip decimal, `NaN` and `Infinity` spelled as in JS.
+fn print_eval_js(result: &NixEvalResult) {
+    match result {
+        NixEvalResult::Float(f) => println!("{}", fmt_float_js(*f)),
+        other => print_eval(other),
+    }
+}
+
+fn fmt_float_js(x: f64) -> String {
+    dnx_js::runtime::js_number_to_string(x)
+}
+
 // ── py ──────────────────────────────────────────────────────────────────────
 
 /// `dnx py eval EXPR` (a Python-subset expression) or `dnx py FILE.py` (a
@@ -251,6 +268,49 @@ fn cmd_py(args: &[String]) {
 /// never reads a missing file as an empty program).
 fn read_py_file(path: &str) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|e| die(format!("{path}: {e}")))
+}
+
+// ── js ──────────────────────────────────────────────────────────────────────
+
+/// `dnx js eval EXPR` or `dnx js FILE.(js|mjs|cjs|ts|mts|cts)`. The JS/TS
+/// frontend lowers to the same core IR and runs on the same δ-net engine.
+fn cmd_js(args: &[String]) {
+    if wants_help(args) {
+        help(
+            "usage: dnx js [eval [--file PATH] EXPR | FILE.js|.ts]\n\
+             \n\
+             Evaluate a JavaScript/TypeScript-subset program on the same δ-net engine as Nix.\n\
+             eval EXPR          evaluate the given expression string\n\
+             eval --file PATH   evaluate the JS/TS file at PATH\n\
+             FILE.js|.ts        evaluate the JS/TS file FILE",
+        );
+    }
+    let runtime = JsRuntime::pure();
+    let result = match args.first().map(String::as_str) {
+        Some("eval") => match args.get(1).map(String::as_str) {
+            Some("--file") | Some("-f") => match args.get(2) {
+                Some(path) => runtime.eval_file(Path::new(path)),
+                None => die("js eval --file requires a path"),
+            },
+            Some(_) => runtime.eval(&args[1..].join(" "), "<js>"),
+            None => die("js eval requires an expression"),
+        },
+        Some(path)
+            if path.ends_with(".js")
+                || path.ends_with(".mjs")
+                || path.ends_with(".cjs")
+                || path.ends_with(".ts")
+                || path.ends_with(".mts")
+                || path.ends_with(".cts") =>
+        {
+            runtime.eval_file(Path::new(path))
+        }
+        Some(other) => die(format!(
+            "js: expected `eval EXPR` or a JS/TS file, got {other:?}"
+        )),
+        None => die("js: expected `eval EXPR` or a JS/TS file"),
+    };
+    print_eval_js(&result);
 }
 
 // ── test ──────────────────────────────────────────────────────────────────

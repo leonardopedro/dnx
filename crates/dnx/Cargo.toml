@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 dnx-lang = { path = "../dnx-lang" }
 dnx-pyparse = { path = "../dnx-pyparse" }
+dnx-js = { path = "../dnx-js" }
 dnx-flake = { path = "../dnx-flake" }
 dnx-drv = { path = "../dnx-drv" }
 dnx-store = { path = "../dnx-store" }

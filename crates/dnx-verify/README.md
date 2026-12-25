@@ -11,6 +11,7 @@ dnx-verify check --nix '2 + 3' --austral '(2 + 3)'
 
 dnx-verify check --nix '2 + 3' --austral '(2 + 4)'
 # verdict   NOT equivalent (canonical nets differ)   # exit 1
+# diff      node 0 at root: left=5 right=6
 
 # A real catch: the AustralVM arithmetic parser does not apply * before +,
 # so this translation silently computes 9 instead of Nix's 7.
@@ -23,13 +24,15 @@ dnx-verify nix-hash --expr '1 + 2'
 dnx-verify austral-hash --expr '(1 + 2)'
 dnx-verify check --nix-file default.nix --austral-file Main.aum --json
 dnx-verify austral-check --reference Ref.aum --austral-file Main.aum
+dnx-verify austral-check --reference-expr 'x + y' --austral-expr 'x - y'
 ```
 
 | flag | meaning |
 |---|---|
 | `--nix EXPR` / `--nix-file PATH` | the Nix expression |
 | `--austral SRC` / `--austral-file PATH` | the AustralVM source fragment (`let … return e;`, a bare expression, a function declaration, or `module body … end module body.`) |
-| `--reference` / `--reference-file` | the known-good AustralVM module for `austral-check` |
+| `--reference` / `--reference-file` / `--reference-expr` | the known-good AustralVM module, or a body expression, for `austral-check` |
+| `--austral-expr` | the body expression to compare in `austral-check` (instead of a file) |
 | `--expr`, `--file` | the single input for `nix-hash` / `austral-hash` |
 | `--json` | machine-readable result |
 | `--dump` | print the reduced kernel net (debugging) |
@@ -187,6 +190,19 @@ mismatch, not an isomorphism. The `entities` list (also in `--json`) is the
 opaque vocabulary each side still mentions, which makes a structural mismatch
 readable: two modules can have the same agent count and still differ only in
 one name. Exit status is the same `0/1/2`.
+
+## Node-level counterexamples
+
+A `different` verdict also reports the first differing nodes. Both nets are
+walked in the canonical first-visit order the serializer uses, so position `i`
+pairs the same structural place on each side regardless of allocation order.
+Each row gives the canonical position, the slot path from the root, and both
+agent labels (or `<absent>` when a side ended). When every label agrees and the
+digests still differ, the first differing canonical wiring byte is reported
+instead. `--json` carries the same list under `counterexample`.
+
+This is a diagnosis: it does not change a verdict or an exit status. Two equal
+nets give an empty counterexample.
 
 ## How the comparison works
 

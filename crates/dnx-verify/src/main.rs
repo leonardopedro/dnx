@@ -16,15 +16,16 @@
 //! verdict its manifest requires is 1.
 
 use dnx_verify::{
-    austral_check, austral_side, check, check_pairs, load_manifest, manifest_json,
-    manifest_json_preserving, nix_side, scan_dir, Expected, PairReport, Side, Verdict, VerifyError,
+    austral_check, austral_side, check, check_pairs, counterexample, load_manifest, manifest_json,
+    manifest_json_preserving, nix_side, scan_dir, Counterexample, Expected, PairReport, Side,
+    Verdict, VerifyError,
 };
 use std::process::ExitCode;
 
 const USAGE: &str = "\
 usage: dnx-verify check (--nix EXPR | --nix-file PATH) (--austral SRC | --austral-file PATH) [--json]
        dnx-verify check --manifest PATH [--json]
-       dnx-verify austral-check (--reference SRC | --reference-file PATH) (--austral SRC | --austral-file PATH) [--json]
+       dnx-verify austral-check (--reference SRC | --reference-file PATH | --reference-expr EXPR) (--austral SRC | --austral-file PATH | --austral-expr EXPR) [--json]
        dnx-verify nix-hash (--expr EXPR | --file PATH) [--json]
        dnx-verify austral-hash (--expr SRC | --file PATH) [--json]
        dnx-verify scan [--dir DIR] [--output PATH]
@@ -35,7 +36,9 @@ check          reduce both sides to DeltaNet normal forms and compare their
                pair's optional `expect` field records its required verdict
 austral-check  compare two AustralVM sources structurally, including nets
                that still contain Entity names (a translation against a
-               reference module)
+               reference module); a differing verdict also prints a node-level
+               counterexample (first differing canonical node positions, paths
+               and labels, or the wiring byte when labels match)
 nix-hash       print the Nix side's digest and reduced net size
 austral-hash   print the AustralVM side's digest and reduced net size
 scan           pair `foo.nix` with `foo.aum` by path stem under DIR and write
@@ -85,6 +88,8 @@ struct Flags {
     austral_file: Option<String>,
     reference: Option<String>,
     reference_file: Option<String>,
+    reference_expr: Option<String>,
+    austral_expr: Option<String>,
     dir: Option<String>,
     output: Option<String>,
     expr: Option<String>,
@@ -103,6 +108,8 @@ impl Flags {
             austral_file: None,
             reference: None,
             reference_file: None,
+            reference_expr: None,
+            austral_expr: None,
             dir: None,
             output: None,
             expr: None,
@@ -127,6 +134,8 @@ impl Flags {
                 "--austral-file" => f.austral_file = Some(value("--austral-file")?),
                 "--reference" => f.reference = Some(value("--reference")?),
                 "--reference-file" => f.reference_file = Some(value("--reference-file")?),
+                "--reference-expr" => f.reference_expr = Some(value("--reference-expr")?),
+                "--austral-expr" => f.austral_expr = Some(value("--austral-expr")?),
                 "--dir" => f.dir = Some(value("--dir")?),
                 "--output" => f.output = Some(value("--output")?),
                 "--expr" => f.expr = Some(value("--expr")?),
@@ -186,8 +195,16 @@ fn cmd_austral_check(flags: Flags) -> Result<ExitCode, String> {
     if flags.nix.is_some() || flags.nix_file.is_some() {
         return Err("austral-check takes two AustralVM sources, not a Nix expression".into());
     }
-    let reference = read_source(flags.reference, flags.reference_file, "--reference")?;
-    let translated = read_source(flags.austral, flags.austral_file, "--austral")?;
+    let reference = read_source(
+        flags.reference.or(flags.reference_expr),
+        flags.reference_file,
+        "--reference",
+    )?;
+    let translated = read_source(
+        flags.austral.or(flags.austral_expr),
+        flags.austral_file,
+        "--austral",
+    )?;
     Ok(report_verdict(
         austral_check(&reference, &translated),
         "reference",
@@ -228,16 +245,19 @@ fn report_verdict(
             ExitCode::SUCCESS
         }
         Ok(Verdict::Different { left, right }) => {
+            let diff = counterexample(&left, &right);
             if json {
                 println!(
-                    "{{\"verdict\":\"different\",\"{left_label}\":{},\"{right_label}\":{}}}",
+                    "{{\"verdict\":\"different\",\"{left_label}\":{},\"{right_label}\":{},\"counterexample\":{}}}",
                     json_side(&left),
-                    json_side(&right)
+                    json_side(&right),
+                    json_counterexample(&diff)
                 );
             } else {
                 print_side(left_label, &left);
                 print_side(right_label, &right);
                 println!("verdict   NOT equivalent (canonical nets differ)");
+                print_counterexample(&diff);
             }
             ExitCode::from(1)
         }
@@ -375,7 +395,11 @@ fn reject_manifest(flags: &Flags) -> Result<(), String> {
 }
 
 fn reject_reference(flags: &Flags) -> Result<(), String> {
-    if flags.reference.is_some() || flags.reference_file.is_some() {
+    if flags.reference.is_some()
+        || flags.reference_file.is_some()
+        || flags.reference_expr.is_some()
+        || flags.austral_expr.is_some()
+    {
         Err("--reference is only valid with `austral-check`".into())
     } else {
         Ok(())
@@ -474,6 +498,16 @@ fn print_report(report: &PairReport) {
                 "{label:<9}{name:<24} different   nix={} austral={}{note}",
                 left.hash, right.hash
             );
+            let diff = counterexample(left, right);
+            for d in &diff.diffs {
+                println!(
+                    "         node {} at {}: nix={} austral={}",
+                    d.position, d.path, d.left, d.right
+                );
+            }
+            if !diff.detail.is_empty() {
+                println!("         {}", diff.detail);
+            }
         }
         Err(e) => println!("[error]  {name:<24} {e}"),
     }
@@ -497,16 +531,55 @@ fn json_report(report: &PairReport) -> String {
             json_side(right)
         ),
         Ok(Verdict::Different { left, right }) => format!(
-            "{{\"name\":\"{name}\",\"verdict\":\"different\",\"passed\":{}{expected},\"nix\":{},\"austral\":{}}}",
+            "{{\"name\":\"{name}\",\"verdict\":\"different\",\"passed\":{}{expected},\"nix\":{},\"austral\":{},\"counterexample\":{}}}",
             report.passed(),
             json_side(left),
-            json_side(right)
+            json_side(right),
+            json_counterexample(&counterexample(left, right))
         ),
         Err(e) => format!(
             "{{\"name\":\"{name}\",\"verdict\":\"error\",\"passed\":false{expected},\"error\":\"{}\"}}",
             json_escape(&e.to_string())
         ),
     }
+}
+
+fn print_counterexample(diff: &Counterexample) {
+    for d in &diff.diffs {
+        println!(
+            "diff      node {} at {}: left={} right={}",
+            d.position, d.path, d.left, d.right
+        );
+    }
+    if !diff.detail.is_empty() {
+        println!("diff      {}", diff.detail);
+    }
+    if diff.is_empty() {
+        println!("diff      (no node difference; digests differ)");
+    }
+}
+
+fn json_counterexample(diff: &Counterexample) -> String {
+    let diffs: Vec<String> = diff
+        .diffs
+        .iter()
+        .map(|d| {
+            format!(
+                "{{\"position\":{},\"path\":\"{}\",\"left\":\"{}\",\"right\":\"{}\"}}",
+                d.position,
+                json_escape(&d.path),
+                json_escape(&d.left),
+                json_escape(&d.right)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"left_nodes\":{},\"right_nodes\":{},\"diffs\":[{}],\"detail\":\"{}\"}}",
+        diff.left_nodes,
+        diff.right_nodes,
+        diffs.join(","),
+        json_escape(&diff.detail)
+    )
 }
 
 fn print_side(label: &str, side: &Side) {
