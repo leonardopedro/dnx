@@ -20,9 +20,8 @@ use dnx_elab::{alpha_rename, elaborate_with_prims, pass0, pass1, PrimCtx};
 use dnx_lang::runtime::{NixEvalError, NixEvalResult};
 use dnx_prim::prim::{nixprimfun_to_entry, nixprimval_to_value, NixPrimFun, NixPrimVal};
 
-use crate::backend::lower_core_to_ast;
 use crate::ir::LowerError;
-use crate::{compile_js_source, render_error};
+use crate::{compile_js_to_ast, compile_js_to_ast_inner, render_error, with_large_stack};
 
 type JsAst = Ast<NixPrimVal, NixPrimFun>;
 
@@ -38,8 +37,7 @@ impl JsRuntime {
 
     /// Compile JS/TS source to the shared dnx core AST.
     pub fn compile(&self, source: &str, filename: &str) -> Result<JsAst, LowerError> {
-        let core = compile_js_source(source, filename)?;
-        lower_core_to_ast(&core)
+        compile_js_to_ast(source, filename)
     }
 
     fn prelude_defs() -> Result<HashMap<Arc<str>, JsAst>, LowerError> {
@@ -61,9 +59,11 @@ impl JsRuntime {
         source: &str,
         filename: &str,
     ) -> Result<(Net<Proper, ΔK>, PrimState, PortId), NixEvalResult> {
-        let ast = self.compile(source, filename).map_err(|e| {
-            NixEvalResult::Error(NixEvalError::Readback(render_error(source, filename, &e)))
-        })?;
+        let ast = crate::check_source_nesting(source)
+            .and_then(|()| compile_js_to_ast_inner(source, filename))
+            .map_err(|e| {
+                NixEvalResult::Error(NixEvalError::Readback(render_error(source, filename, &e)))
+            })?;
         let defs = Self::prelude_defs()
             .map_err(|e| NixEvalResult::Error(NixEvalError::Readback(e.to_string())))?;
         let ast =
@@ -108,6 +108,15 @@ impl JsRuntime {
 
     /// Evaluate JS/TS source on the shared Δ-Net engine.
     pub fn eval(&self, source: &str, filename: &str) -> NixEvalResult {
+        match with_large_stack(|| self.eval_inner(source, filename)) {
+            Ok(result) => result,
+            Err(message) => {
+                NixEvalResult::Error(NixEvalError::Readback(format!("{filename}: {message}")))
+            }
+        }
+    }
+
+    fn eval_inner(&self, source: &str, filename: &str) -> NixEvalResult {
         let (mut net, mut prim_state, root_port) = match self.build_net(source, filename) {
             Ok(t) => t,
             Err(e) => return e,

@@ -11,6 +11,44 @@ fn span_of(span: OxcSpan) -> Span {
     Span::new(span.start as usize, span.end as usize)
 }
 
+/// Readable name for an expression form that has no lowering, used in the
+/// refusal diagnostic instead of the AST debug dump.
+fn expression_kind(expr: &Expression<'_>) -> &'static str {
+    match expr {
+        Expression::NewExpression(_) => "new expression",
+        Expression::RegExpLiteral(_) => "regular expression literal",
+        Expression::TaggedTemplateExpression(_) => "tagged template literal",
+        Expression::ClassExpression(_) => "class expression",
+        Expression::AwaitExpression(_) => "await expression",
+        Expression::YieldExpression(_) => "yield expression",
+        Expression::ImportExpression(_) => "dynamic import",
+        Expression::MetaProperty(_) => "meta property",
+        Expression::Super(_) => "super",
+        Expression::PrivateInExpression(_) => "private brand check",
+        Expression::ChainExpression(_) => "optional chain",
+        Expression::JSXElement(_) | Expression::JSXFragment(_) => "JSX",
+        Expression::TSAsExpression(_)
+        | Expression::TSSatisfiesExpression(_)
+        | Expression::TSNonNullExpression(_)
+        | Expression::TSTypeAssertion(_)
+        | Expression::TSInstantiationExpression(_) => "TypeScript type expression",
+        _ => "this expression",
+    }
+}
+
+fn statement_kind(stmt: &Statement<'_>) -> &'static str {
+    match stmt {
+        Statement::DebuggerStatement(_) => "debugger statement",
+        Statement::TSInterfaceDeclaration(_) => "interface declaration",
+        Statement::TSTypeAliasDeclaration(_) => "type alias declaration",
+        Statement::TSEnumDeclaration(_) => "enum declaration",
+        Statement::TSModuleDeclaration(_) => "namespace declaration",
+        Statement::TSImportEqualsDeclaration(_) => "import-equals declaration",
+        Statement::TSExportAssignment(_) => "export-assignment declaration",
+        _ => "this statement",
+    }
+}
+
 #[derive(Clone)]
 enum BreakContext {
     UnsupportedLoop,
@@ -136,13 +174,61 @@ impl LowerEnv {
     }
 }
 
+/// Largest statement-sequence / expression recursion depth accepted by the
+/// lowerer. Deeper input returns a located error instead of overflowing the
+/// stack.
+const MAX_STMT_SEQUENCE: usize = 4096;
+
+struct DepthGuard<'a>(&'a std::cell::Cell<usize>);
+
+impl Drop for DepthGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
 pub struct JsLowerer<'a> {
     semantic: &'a Semantic<'a>,
+    expr_depth: std::cell::Cell<usize>,
+    stmt_depth: std::cell::Cell<usize>,
 }
 
 impl<'a> JsLowerer<'a> {
     pub fn new(semantic: &'a Semantic<'a>) -> Self {
-        Self { semantic }
+        Self {
+            semantic,
+            expr_depth: std::cell::Cell::new(0),
+            stmt_depth: std::cell::Cell::new(0),
+        }
+    }
+
+    fn enter_expr(&self, span: Span) -> Result<DepthGuard<'_>, LowerError> {
+        let next = self.expr_depth.get() + 1;
+        if next > crate::MAX_NESTING_DEPTH {
+            return Err(LowerError::unsupported(
+                span,
+                format!(
+                    "expression nesting depth exceeds the supported limit ({})",
+                    crate::MAX_NESTING_DEPTH
+                ),
+            ));
+        }
+        self.expr_depth.set(next);
+        Ok(DepthGuard(&self.expr_depth))
+    }
+
+    fn enter_stmt_sequence(&self, span: Span) -> Result<DepthGuard<'_>, LowerError> {
+        let next = self.stmt_depth.get() + 1;
+        if next > MAX_STMT_SEQUENCE {
+            return Err(LowerError::unsupported(
+                span,
+                format!(
+                    "statement sequence length exceeds the supported limit ({MAX_STMT_SEQUENCE}) in one scope"
+                ),
+            ));
+        }
+        self.stmt_depth.set(next);
+        Ok(DepthGuard(&self.stmt_depth))
     }
 
     pub fn lower_program(&self, program: &Program<'a>) -> Result<CoreExpr, LowerError> {
@@ -385,6 +471,7 @@ impl<'a> JsLowerer<'a> {
         let Some((first, rest)) = stmts.split_first() else {
             return Ok(tail_cont.cloned().unwrap_or(CoreExpr::Lit(Literal::Null)));
         };
+        let _stmt_guard = self.enter_stmt_sequence(span_of(first.span()))?;
 
         match first {
             Statement::VariableDeclaration(decl) => {
@@ -595,7 +682,10 @@ impl<'a> JsLowerer<'a> {
                 let span = span_of(GetSpan::span(other));
                 Err(LowerError::unsupported(
                     span,
-                    format!("statement is not supported: {other:?}"),
+                    format!(
+                        "statement form `{}` is not supported",
+                        statement_kind(other)
+                    ),
                 ))
             }
         }
@@ -1533,6 +1623,17 @@ impl<'a> JsLowerer<'a> {
         let mut phi_vars: Vec<String> = mutated.into_iter().collect();
         phi_vars.sort();
 
+        // Simple branches (assignments, declarations, nested simple `if`)
+        // lower to conditional expressions for the mutated variables. This
+        // keeps a single recursive loop call in a loop body instead of
+        // duplicating the call through a join lambda, which the current
+        // engine cannot reduce inside a cyclic `Fix`.
+        if let Some(out) = self.try_lower_if_conditional(
+            if_stmt, &phi_vars, &cond, rest, env, tail_cont,
+        )? {
+            return Ok(out);
+        }
+
         let join_name = env.fresh_internal("$phi_join");
         let mut join_env = env.clone();
         let mut join_params = Vec::with_capacity(phi_vars.len());
@@ -1557,6 +1658,92 @@ impl<'a> JsLowerer<'a> {
             join_body,
             CoreExpr::If(Box::new(cond), Box::new(then_expr), Box::new(else_expr)),
         ))
+    }
+
+    /// Lowers an `if` that mutates outer variables into `let` bindings whose
+    /// values are `If(cond, then_value, else_value)`. Returns `None` when a
+    /// branch contains control flow (return, loops, switch) or a binding that
+    /// cannot be reduced to a plain value expression.
+    fn try_lower_if_conditional(
+        &self,
+        if_stmt: &IfStatement<'a>,
+        phi_vars: &[String],
+        cond: &CoreExpr,
+        rest: &[Statement<'a>],
+        env: &mut LowerEnv,
+        tail_cont: Option<&CoreExpr>,
+    ) -> Result<Option<CoreExpr>, LowerError> {
+        if !stmt_can_conditionalize(&if_stmt.consequent) {
+            return Ok(None);
+        }
+        if let Some(alt) = &if_stmt.alternate {
+            if !stmt_can_conditionalize(alt) {
+                return Ok(None);
+            }
+        }
+        let mut then_env = env.clone();
+        let then_body = self.lower_single_stmt(&if_stmt.consequent, &mut then_env, None)?;
+        let mut then_bindings = HashMap::new();
+        if !collect_let_chain(&then_body, &mut then_bindings) {
+            return Ok(None);
+        }
+        let mut else_env = env.clone();
+        let else_body = match &if_stmt.alternate {
+            Some(alt) => self.lower_single_stmt(alt, &mut else_env, None)?,
+            None => CoreExpr::Lit(Literal::Null),
+        };
+        let mut else_bindings = HashMap::new();
+        if !collect_let_chain(&else_body, &mut else_bindings) {
+            return Ok(None);
+        }
+
+        let mut values: Vec<(CoreExpr, CoreExpr)> = Vec::with_capacity(phi_vars.len());
+        for var in phi_vars {
+            let then_name = then_env.lookup_var(var);
+            let then_val = match then_bindings.get(&then_name) {
+                Some(v) => match expand_bindings(v, &then_bindings, 0) {
+                    Some(e) => e,
+                    None => return Ok(None),
+                },
+                None => CoreExpr::Var(then_name),
+            };
+            let else_name = else_env.lookup_var(var);
+            let else_val = match else_bindings.get(&else_name) {
+                Some(v) => match expand_bindings(v, &else_bindings, 0) {
+                    Some(e) => e,
+                    None => return Ok(None),
+                },
+                None => CoreExpr::Var(else_name),
+            };
+            if !is_plain_value_expr(&then_val) || !is_plain_value_expr(&else_val) {
+                return Ok(None);
+            }
+            values.push((then_val, else_val));
+        }
+
+        let cond_name = env.fresh_internal("$ifcond");
+        let cond_var = CoreExpr::Var(cond_name.clone());
+        let mut new_names = Vec::with_capacity(phi_vars.len());
+        for var in phi_vars {
+            let new_name = env.alloc_name(&format!("{var}__if"));
+            new_names.push((var.clone(), new_name));
+        }
+        for (var, new_name) in &new_names {
+            env.override_var(var, new_name.clone());
+        }
+        let next = self.lower_stmt_list(rest, env, tail_cont)?;
+        let mut body = next;
+        for ((_, new_name), (then_val, else_val)) in
+            new_names.iter().rev().zip(values.iter().rev())
+        {
+            let value = CoreExpr::If(
+                Box::new(cond_var.clone()),
+                Box::new(then_val.clone()),
+                Box::new(else_val.clone()),
+            );
+            body = CoreExpr::let_in(new_name.clone(), value, body);
+        }
+        Ok(Some(CoreExpr::let_in(cond_name, cond.clone(), body)))
     }
 
     fn lower_jump_branch(
@@ -1596,6 +1783,8 @@ impl<'a> JsLowerer<'a> {
         let Some((first, rest)) = slices.split_first() else {
             return Ok(tail_cont.cloned().unwrap_or(CoreExpr::Lit(Literal::Null)));
         };
+        let _stmt_guard =
+            self.enter_stmt_sequence(first.first().map(|s| span_of(s.span())).unwrap_or_default())?;
         let mut probe_env = env.clone();
         self.lower_stmt_list(first, &mut probe_env, None)?;
         let rest_expr = self.lower_stmt_slices(rest, &mut probe_env, tail_cont)?;
@@ -2246,6 +2435,7 @@ impl<'a> JsLowerer<'a> {
         expr: &Expression<'a>,
         env: &mut LowerEnv,
     ) -> Result<CoreExpr, LowerError> {
+        let _depth_guard = self.enter_expr(span_of(expr.span()))?;
         match expr {
             Expression::NullLiteral(_) => Ok(CoreExpr::Lit(Literal::Null)),
             Expression::BooleanLiteral(b) => Ok(CoreExpr::Lit(Literal::Bool(b.value))),
@@ -2637,8 +2827,21 @@ impl<'a> JsLowerer<'a> {
                         }
                     }
                 }
+                if member.property.name == "length" {
+                    if let Expression::Identifier(ident) = &member.object {
+                        if let Some(ident_sym) = self.reference_symbol(ident) {
+                            let ssa = env.lookup(Some(ident_sym), ident.name.as_str());
+                            if let Some(len) = env.known_lengths.get(&ssa) {
+                                return Ok(CoreExpr::Lit(Literal::Number(*len as f64)));
+                            }
+                        }
+                    }
+                }
                 let object = self.lower_expr(&member.object, env)?;
                 if member.property.name == "length" {
+                    if let Some(len) = static_collection_len(&object) {
+                        return Ok(CoreExpr::Lit(Literal::Number(len as f64)));
+                    }
                     return Ok(CoreExpr::UnaryOp(UnaryOp::Length, Box::new(object)));
                 }
                 Ok(CoreExpr::FieldAccess(
@@ -2731,7 +2934,10 @@ impl<'a> JsLowerer<'a> {
             }
             other => Err(LowerError::unsupported(
                 span_of(other.span()),
-                format!("expression is not supported: {other:?}"),
+                format!(
+                    "expression form `{}` is not supported",
+                    expression_kind(other)
+                ),
             )),
         }
     }

@@ -2171,3 +2171,85 @@ fn compilation_is_deterministic() {
     let second = compile_js_source(src, "det.js").expect("second compile");
     assert_eq!(first, second);
 }
+
+#[test]
+fn deep_nesting_is_refused_not_overflowing() {
+    for depth in [600usize, 5000] {
+        let src = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
+        let err = compile_js_source(&src, "deep.js").expect_err("deep nesting must be refused");
+        assert!(
+            err.message().contains("nesting depth"),
+            "unexpected error: {}",
+            err.message()
+        );
+        assert!(err.span().is_some(), "refusal must carry a span");
+    }
+    let unary = format!("{}true", "!".repeat(600));
+    let err = compile_js_source(&unary, "unary.js").expect_err("deep unary chain must be refused");
+    assert!(
+        err.message().contains("expression nesting depth"),
+        "unexpected error: {}",
+        err.message()
+    );
+    let nested_arrays = format!("{}{}", "[".repeat(600), "]".repeat(600));
+    let err = compile_js_source(&nested_arrays, "arrays.js")
+        .expect_err("deeply nested arrays must be refused");
+    assert!(err.message().contains("nesting depth"), "{}", err.message());
+}
+
+#[test]
+fn long_statement_sequence_compiles_without_stack_overflow() {
+    let long: String = (0..1000)
+        .map(|i| format!("let x{i}={i}"))
+        .collect::<Vec<_>>()
+        .join(";")
+        + "; x0";
+    let core = compile_js_source(&long, "long.js").expect("long sequence must compile");
+    assert!(matches!(core, CoreExpr::Let(..)));
+    compile_js_to_ast(&long, "long.js").expect("long sequence must lower to Ast");
+    // Evaluation may hit the engine's documented LO path limit, but it must
+    // return a value or an error, never crash.
+    match eval_js_source(&long, "long.js") {
+        NixEvalResult::Int(_) | NixEvalResult::Error(_) => {}
+        other => panic!("unexpected long-sequence result: {}", show(&other)),
+    }
+}
+
+#[test]
+fn repeated_function_calls_are_not_corrupted() {
+    assert_eq!(show(&eval("let f=(x)=>x+1; f(1)+f(2)+f(3)")), "Int(9)");
+    assert_eq!(
+        show(&eval(
+            "function f(x){return x+1} let a=f(1); let b=f(2); let c=f(3); a+b+c"
+        )),
+        "Int(9)"
+    );
+    assert_eq!(
+        show(&eval(
+            "function f(x){ switch(x){ case 1: return 'one'; default: return 'other' } } f(1)+f(2)"
+        )),
+        "Str(\"oneother\")"
+    );
+    assert_eq!(
+        show(&eval(
+            "function f(x){ if (x<0) { return -1 } else if (x===0) { return 0 } return 1 } f(-3)+f(0)+f(2)"
+        )),
+        "Int(0)"
+    );
+    let cases: String = (1..=120)
+        .map(|i| format!("case {i}: return {i}; "))
+        .collect();
+    let src = format!("function f(x){{ switch(x){{ {cases} default: return 0 }} }} f(1)+f(2)+f(3)");
+    assert_eq!(show(&eval(&src)), "Int(6)");
+}
+
+#[test]
+fn array_length_in_loop_condition_is_statically_bounded() {
+    let got = eval("let a=[1,2,3]; let s=0; let i=0; while(i<a.length){ s+=a[i]; i++ } s");
+    assert_eq!(show(&got), "Int(6)");
+    let got = eval("let s='abc'; let i=0; let n=0; while(i<s.length){ n++; i++ } n");
+    assert_eq!(show(&got), "Int(3)");
+    // Reassignment and mutators still report the current length.
+    assert_eq!(show(&eval("let a=[1,2]; a=[1,2,3]; a.length")), "Int(3)");
+    assert_eq!(show(&eval("let a=[1,2,3]; a.push(4); a.length")), "Int(4)");
+}

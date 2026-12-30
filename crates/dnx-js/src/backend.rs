@@ -10,7 +10,7 @@ use std::sync::Arc;
 use dnx_ast::{Ast, HandlerBranch};
 use dnx_prim::prim::{NixPrimFun, NixPrimVal};
 
-use crate::ir::{BinOp, CoreExpr, Literal, LowerError, UnaryOp};
+use crate::ir::{BinOp, CoreExpr, Literal, LowerError, Span, UnaryOp};
 
 type E = Ast<NixPrimVal, NixPrimFun>;
 type Name = Arc<str>;
@@ -256,6 +256,204 @@ impl AstLowerer {
     }
 }
 
+fn core_expr_size(expr: &CoreExpr) -> usize {
+    match expr {
+        CoreExpr::Lit(_) | CoreExpr::Var(_) => 1,
+        CoreExpr::Lam(_, b) | CoreExpr::Fix(b) => 1 + core_expr_size(b),
+        CoreExpr::Let(_, v, b) => 1 + core_expr_size(v) + core_expr_size(b),
+        CoreExpr::App(f, x) | CoreExpr::BinOp(_, f, x) | CoreExpr::Index(f, x) => {
+            1 + core_expr_size(f) + core_expr_size(x)
+        }
+        CoreExpr::UnaryOp(_, i) | CoreExpr::FieldAccess(i, _) => 1 + core_expr_size(i),
+        CoreExpr::If(c, t, e) => 1 + core_expr_size(c) + core_expr_size(t) + core_expr_size(e),
+        CoreExpr::Record(fields) => 1 + fields.values().map(core_expr_size).sum::<usize>(),
+        CoreExpr::List(items) => 1 + items.iter().map(core_expr_size).sum::<usize>(),
+        CoreExpr::Effect(_, args) => 1 + args.iter().map(core_expr_size).sum::<usize>(),
+    }
+}
+
+fn bound_names(expr: &CoreExpr, out: &mut std::collections::HashSet<String>) {
+    match expr {
+        CoreExpr::Lit(_) | CoreExpr::Var(_) => {}
+        CoreExpr::Lam(p, b) => {
+            out.insert(p.clone());
+            bound_names(b, out);
+        }
+        CoreExpr::Let(n, v, b) => {
+            out.insert(n.clone());
+            bound_names(v, out);
+            bound_names(b, out);
+        }
+        CoreExpr::Fix(b) | CoreExpr::UnaryOp(_, b) | CoreExpr::FieldAccess(b, _) => {
+            bound_names(b, out)
+        }
+        CoreExpr::App(f, x) | CoreExpr::BinOp(_, f, x) | CoreExpr::Index(f, x) => {
+            bound_names(f, out);
+            bound_names(x, out);
+        }
+        CoreExpr::If(c, t, e) => {
+            bound_names(c, out);
+            bound_names(t, out);
+            bound_names(e, out);
+        }
+        CoreExpr::Record(fields) => {
+            for v in fields.values() {
+                bound_names(v, out);
+            }
+        }
+        CoreExpr::List(items) => {
+            for v in items {
+                bound_names(v, out);
+            }
+        }
+        CoreExpr::Effect(_, args) => {
+            for v in args {
+                bound_names(v, out);
+            }
+        }
+    }
+}
+
+fn free_vars(
+    expr: &CoreExpr,
+    bound: &std::collections::HashSet<String>,
+    out: &mut std::collections::HashSet<String>,
+) {
+    match expr {
+        CoreExpr::Lit(_) => {}
+        CoreExpr::Var(v) => {
+            if !bound.contains(v) {
+                out.insert(v.clone());
+            }
+        }
+        CoreExpr::Lam(p, b) => {
+            let mut inner = bound.clone();
+            inner.insert(p.clone());
+            free_vars(b, &inner, out);
+        }
+        CoreExpr::Let(n, v, b) => {
+            free_vars(v, bound, out);
+            let mut inner = bound.clone();
+            inner.insert(n.clone());
+            free_vars(b, &inner, out);
+        }
+        CoreExpr::App(f, x) | CoreExpr::BinOp(_, f, x) | CoreExpr::Index(f, x) => {
+            free_vars(f, bound, out);
+            free_vars(x, bound, out);
+        }
+        CoreExpr::Fix(b) | CoreExpr::UnaryOp(_, b) | CoreExpr::FieldAccess(b, _) => {
+            free_vars(b, bound, out)
+        }
+        CoreExpr::If(c, t, e) => {
+            free_vars(c, bound, out);
+            free_vars(t, bound, out);
+            free_vars(e, bound, out);
+        }
+        CoreExpr::Record(fields) => {
+            for v in fields.values() {
+                free_vars(v, bound, out);
+            }
+        }
+        CoreExpr::List(items) => {
+            for v in items {
+                free_vars(v, bound, out);
+            }
+        }
+        CoreExpr::Effect(_, args) => {
+            for v in args {
+                free_vars(v, bound, out);
+            }
+        }
+    }
+}
+
+/// Inlines a function-valued binding (`Lam` or `Fix`) into its uses when it has
+/// more than one use. Duplicating a function value through a `Rep` chain inside
+/// nested binders/call positions can hang or corrupt the cyclic net on the
+/// current engine, while independent copies of the lambda body evaluate
+/// correctly. Substitution is bounded by size and refuses capture.
+fn inline_multi_use_functions(expr: CoreExpr, budget: &mut usize) -> Result<CoreExpr, LowerError> {
+    Ok(match expr {
+        CoreExpr::Let(name, val, body) => {
+            let val = inline_multi_use_functions(*val, budget)?;
+            let body = inline_multi_use_functions(*body, budget)?;
+            let is_fn = matches!(val, CoreExpr::Lam(..) | CoreExpr::Fix(..));
+            let uses = count_var_uses(&body, &name);
+            if is_fn && uses > 1 {
+                let size = core_expr_size(&val);
+                let growth = size.saturating_mul(uses.saturating_sub(1));
+                if growth > *budget {
+                    return Err(LowerError::unsupported(
+                        Span::default(),
+                        "program size limit exceeded while lowering repeated function uses",
+                    ));
+                }
+                let mut fv = std::collections::HashSet::new();
+                free_vars(&val, &std::collections::HashSet::new(), &mut fv);
+                let mut bn = std::collections::HashSet::new();
+                bound_names(&body, &mut bn);
+                if fv.is_disjoint(&bn) {
+                    *budget -= growth;
+                    return Ok(substitute_var(body, &name, &val));
+                }
+            }
+            CoreExpr::Let(name, Box::new(val), Box::new(body))
+        }
+        CoreExpr::Fix(inner) => {
+            CoreExpr::Fix(Box::new(inline_multi_use_functions(*inner, budget)?))
+        }
+        CoreExpr::Lam(p, body) => {
+            CoreExpr::Lam(p, Box::new(inline_multi_use_functions(*body, budget)?))
+        }
+        CoreExpr::App(f, x) => CoreExpr::App(
+            Box::new(inline_multi_use_functions(*f, budget)?),
+            Box::new(inline_multi_use_functions(*x, budget)?),
+        ),
+        CoreExpr::BinOp(op, f, x) => CoreExpr::BinOp(
+            op,
+            Box::new(inline_multi_use_functions(*f, budget)?),
+            Box::new(inline_multi_use_functions(*x, budget)?),
+        ),
+        CoreExpr::Index(f, x) => CoreExpr::Index(
+            Box::new(inline_multi_use_functions(*f, budget)?),
+            Box::new(inline_multi_use_functions(*x, budget)?),
+        ),
+        CoreExpr::UnaryOp(op, inner) => {
+            CoreExpr::UnaryOp(op, Box::new(inline_multi_use_functions(*inner, budget)?))
+        }
+        CoreExpr::FieldAccess(inner, field) => {
+            CoreExpr::FieldAccess(Box::new(inline_multi_use_functions(*inner, budget)?), field)
+        }
+        CoreExpr::If(c, t, e) => CoreExpr::If(
+            Box::new(inline_multi_use_functions(*c, budget)?),
+            Box::new(inline_multi_use_functions(*t, budget)?),
+            Box::new(inline_multi_use_functions(*e, budget)?),
+        ),
+        CoreExpr::Record(fields) => {
+            let mut out = std::collections::BTreeMap::new();
+            for (k, v) in fields {
+                out.insert(k, inline_multi_use_functions(v, budget)?);
+            }
+            CoreExpr::Record(out)
+        }
+        CoreExpr::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for v in items {
+                out.push(inline_multi_use_functions(v, budget)?);
+            }
+            CoreExpr::List(out)
+        }
+        CoreExpr::Effect(label, args) => {
+            let mut out = Vec::with_capacity(args.len());
+            for v in args {
+                out.push(inline_multi_use_functions(v, budget)?);
+            }
+            CoreExpr::Effect(label, out)
+        }
+        CoreExpr::Lit(_) | CoreExpr::Var(_) => expr,
+    })
+}
+
 /// Hoists nested calls out of strict operand positions into `let` bindings.
 ///
 /// The dnx engine reduces a recursive call reliably when its result reaches a
@@ -265,6 +463,7 @@ impl AstLowerer {
 /// left-to-right operand order.
 struct CallHoister {
     next_id: usize,
+    fix_depth: usize,
 }
 
 impl CallHoister {
@@ -274,13 +473,13 @@ impl CallHoister {
         format!("$call{id}")
     }
 
-    fn is_hoistable(expr: &CoreExpr) -> bool {
-        matches!(expr, CoreExpr::App(..))
+    fn is_hoistable(expr: &CoreExpr, fix_depth: usize) -> bool {
+        fix_depth > 0 && matches!(expr, CoreExpr::App(..))
     }
 
     fn bind_operand(&mut self, expr: CoreExpr, bindings: &mut Vec<(String, CoreExpr)>) -> CoreExpr {
         let lowered = self.anf(expr);
-        if Self::is_hoistable(&lowered) {
+        if Self::is_hoistable(&lowered, self.fix_depth) {
             let name = self.fresh();
             bindings.push((name.clone(), lowered));
             CoreExpr::Var(name)
@@ -313,7 +512,12 @@ impl CallHoister {
                 CoreExpr::let_in(name, self.anf(*val), self.anf(*body))
             }
             CoreExpr::Lam(param, body) => CoreExpr::lam(param, self.anf(*body)),
-            CoreExpr::Fix(inner) => CoreExpr::Fix(Box::new(self.anf(*inner))),
+            CoreExpr::Fix(inner) => {
+                self.fix_depth += 1;
+                let inner = self.anf(*inner);
+                self.fix_depth -= 1;
+                CoreExpr::Fix(Box::new(inner))
+            }
             CoreExpr::App(f, x) => CoreExpr::app(self.anf(*f), self.anf(*x)),
             CoreExpr::FieldAccess(rec, field) => {
                 let mut bindings = Vec::new();
@@ -646,8 +850,13 @@ fn inline_fix_prim_calls(expr: CoreExpr, inside_fix: bool) -> CoreExpr {
 /// parameter result is read back with its final value instead of the initial
 /// root binding.
 pub fn lower_core_to_ast(expr: &CoreExpr) -> Result<E, LowerError> {
-    let mut hoister = CallHoister { next_id: 0 };
+    let mut hoister = CallHoister {
+        next_id: 0,
+        fix_depth: 0,
+    };
     let expr = InlineFixLets::run(expr.clone(), false);
+    let mut inline_budget: usize = 1_000_000;
+    let expr = inline_multi_use_functions(expr, &mut inline_budget)?;
     let expr = hoister.anf(expr);
     let expr = inline_fix_prim_calls(expr, false);
     let mut lowerer = AstLowerer::new();
