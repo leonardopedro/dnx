@@ -179,6 +179,16 @@ impl AstLowerer {
             }
 
             CoreExpr::UnaryOp(op, arg) => {
+                // `typeof obj.field` must read `"undefined"` for a missing own
+                // property, which the shared null/undefined value cannot tell
+                // apart from a property holding null.
+                if matches!(op, UnaryOp::Typeof) {
+                    if let CoreExpr::FieldAccess(rec, field) = arg.as_ref() {
+                        let r = self.lower(rec)?;
+                        let key_val = E::Val(NixPrimVal::Str(Arc::from(field.as_str())));
+                        return Ok(app2(prim_fun("js_typeof_field"), r, key_val));
+                    }
+                }
                 let name = match op {
                     UnaryOp::Neg => "js_neg",
                     UnaryOp::Pos => "js_pos",

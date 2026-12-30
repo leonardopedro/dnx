@@ -3348,6 +3348,16 @@ impl<'a> JsLowerer<'a> {
                             }
                             Ok(Some(self.prim_call(&format!("math_{property}"), args)))
                         }
+                        "random" => {
+                            // JS evaluates the arguments and ignores them. The
+                            // runtime primitive takes one token argument so the
+                            // interaction net can saturate it.
+                            let dummy = args
+                                .into_iter()
+                                .next()
+                                .unwrap_or(CoreExpr::Lit(Literal::Null));
+                            Ok(Some(self.prim_call("math_random", vec![dummy])))
+                        }
                         other => Err(LowerError::unsupported(
                             span_of(member.span),
                             format!("Math.{other} is not supported"),

@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use dnx_ast::Ast;
 use dnx_core::prim::{PrimFunEntry, PrimImpl, PrimState, PrimValue};
@@ -398,6 +400,7 @@ fn jsprimfun_to_entry(f: &NixPrimFun) -> Option<PrimFunEntry> {
         "js_pos" => (1, js_pos),
         "js_not" => (1, js_not),
         "js_typeof" => (1, js_typeof),
+        "js_typeof_field" => (2, js_typeof_field),
         "js_length" => (1, js_length),
         "js_field" => (2, js_field),
         "js_index" => (2, js_index),
@@ -477,6 +480,7 @@ fn jsprimfun_to_entry(f: &NixPrimFun) -> Option<PrimFunEntry> {
         "js_math_max" => (2, js_math_max),
         "js_math_min" => (2, js_math_min),
         "js_math_pow" => (2, js_math_pow),
+        "js_math_random" => (1, js_math_random),
         "js_math_abs" => (1, js_math_abs),
         "js_math_floor" => (1, js_math_floor),
         "js_math_ceil" => (1, js_math_ceil),
@@ -916,6 +920,50 @@ fn js_typeof(args: &[PrimValue]) -> Result<PrimValue, DnxError> {
         _ => return Err(err("js_typeof: expected one argument")),
     };
     Ok(PrimValue::Str(Arc::from(name)))
+}
+
+/// `typeof obj[key]` for a static property read: a missing own property is
+/// `"undefined"` (the shared null value cannot distinguish it from `null`).
+fn js_typeof_field(args: &[PrimValue]) -> Result<PrimValue, DnxError> {
+    match args {
+        [obj, key] => {
+            let key = match key {
+                PrimValue::Str(name) => name.clone(),
+                other => Arc::from(js_string(other)),
+            };
+            let value = match obj {
+                PrimValue::AttrSet(kvs) => kvs
+                    .iter()
+                    .find(|(k, _)| k.as_ref() == key.as_ref())
+                    .map(|(_, v)| v.clone()),
+                PrimValue::List(xs) => {
+                    if key.as_ref() == "length" {
+                        Some(PrimValue::Int(xs.len() as i64))
+                    } else {
+                        canonical_index(key.as_ref()).and_then(|i| xs.get(i).cloned())
+                    }
+                }
+                PrimValue::Str(s) => {
+                    if key.as_ref() == "length" {
+                        Some(PrimValue::Int(s.encode_utf16().count() as i64))
+                    } else {
+                        None
+                    }
+                }
+                PrimValue::Null => {
+                    return Err(err(
+                        "js_typeof_field: cannot read property of null or undefined",
+                    ))
+                }
+                _ => None,
+            };
+            match value {
+                Some(v) => js_typeof(&[v]),
+                None => Ok(PrimValue::Str(Arc::from("undefined"))),
+            }
+        }
+        _ => Err(err("js_typeof_field: expected two arguments")),
+    }
 }
 
 fn js_length(args: &[PrimValue]) -> Result<PrimValue, DnxError> {
@@ -4045,6 +4093,30 @@ fn hypot_algorithm(values: &[f64]) -> f64 {
         sum += r * r;
     }
     max * sum.sqrt()
+}
+
+fn js_math_random(_args: &[PrimValue]) -> Result<PrimValue, DnxError> {
+    static STATE: AtomicU64 = AtomicU64::new(0);
+    let mut state = STATE.load(Ordering::Relaxed);
+    if state == 0 {
+        state = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ 0x9E37_79B9_7F4A_7C15;
+        if state == 0 {
+            state = 0x9E37_79B9_7F4A_7C15;
+        }
+    }
+    // SplitMix64: one step per call, top 53 bits give a uniform double.
+    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    STATE.store(state, Ordering::Relaxed);
+    let value = ((z >> 11) as f64) / ((1u64 << 53) as f64);
+    Ok(PrimValue::Float(value))
 }
 
 fn js_math_hypot(args: &[PrimValue]) -> Result<PrimValue, DnxError> {

@@ -2147,6 +2147,24 @@ fn runtime_descriptor_flags_assign_statements_and_destructuring_assignment() {
 }
 
 #[test]
+fn runtime_math_random_in_range() {
+    for src in ["Math.random()", "Math.random(1, 2)"] {
+        let got = eval(src);
+        match &got {
+            NixEvalResult::Float(f) => assert!((*f >= 0.0 && *f < 1.0), "{src}: {f}"),
+            NixEvalResult::Int(0) => (),
+            _ => panic!("{src}: {}", show(&got)),
+        }
+    }
+    let t = eval("typeof Math.random()");
+    assert!(
+        matches!(&t, NixEvalResult::Str(s) if &**s == "number"),
+        "{}",
+        show(&t)
+    );
+}
+
+#[test]
 fn compilation_is_deterministic() {
     let src = "function add(a, b) { return a + b; } const o = { b: 2, a: 1 }; add(o.a, o.b);";
     let first = compile_js_source(src, "det.js").expect("first compile");
